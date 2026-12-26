@@ -1,0 +1,65 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Locate project directory
+        run: |
+          APP_GRADLE=$(find . -maxdepth 4 -path "*/app/build.gradle" | head -n 1)
+          if [ -z "$APP_GRADLE" ]; then
+            echo "ERROR: app/build.gradle not found!"
+            find . -maxdepth 4
+            exit 1
+          fi
+          PROJ_DIR=$(dirname "$(dirname "$APP_GRADLE")")
+          echo "Found project in: $PROJ_DIR"
+          echo "PROJ_DIR=$PROJ_DIR" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Accept Android SDK Licenses
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate Release Keystore & Build APK
+        working-directory: ${{ env.PROJ_DIR }}
+        run: |
+          keytool -genkeypair -v \
+            -keystore masroufi-release.jks \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -alias masroufi \
+            -storepass masroufi123 \
+            -keypass masroufi123 \
+            -dname "CN=Masroufi, O=Masroufi, C=DZ"
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/Masroufi-v1.2.apk"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Masroufi-APK
+          path: Masroufi-v1.2.apk
