@@ -4,13 +4,18 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.speech.RecognitionListener;
+import android.speech.RecognitionService;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.view.View;
@@ -32,6 +37,7 @@ import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.List;
 
 public class MainActivity extends Activity {
 
@@ -43,7 +49,12 @@ public class MainActivity extends Activity {
     private static final String DATA_FILE = "masroufi_data.json";
     private static final String DATA_TMP_FILE = "masroufi_data.json.tmp";
 
+    private static final String[] VOICE_LANGS = new String[]{"ar-DZ", "ar-EG", "ar-SA", "ar"};
+
     private final Object fileLock = new Object();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final List<ComponentName> voiceServices = new ArrayList<>();
+
     private WebView webView;
     private String pendingSaveContent;
     private ValueCallback<Uri[]> fileCallback;
@@ -51,8 +62,9 @@ public class MainActivity extends Activity {
     private SpeechRecognizer speechRecognizer;
     private boolean isListeningVoice = false;
     private boolean voiceReady = false;
-    private boolean retriedFallbackLang = false;
-    private String pendingVoiceLang = "ar-DZ";
+    private int voiceServiceIdx = 0;
+    private int voiceLangIdx = 0;
+    private int voiceSessionId = 0;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -113,7 +125,9 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        destroySpeechRecognizer();
+        voiceSessionId++;
+        mainHandler.removeCallbacksAndMessages(null);
+        destroySpeechRecognizer(true);
         super.onDestroy();
     }
 
@@ -154,8 +168,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void destroySpeechRecognizer() {
-        isListeningVoice = false;
+    private void destroySpeechRecognizer(boolean resetUi) {
         voiceReady = false;
         if (speechRecognizer != null) {
             try {
@@ -165,7 +178,250 @@ public class MainActivity extends Activity {
             }
             speechRecognizer = null;
         }
-        setVoiceUiListening(false);
+        if (resetUi) {
+            isListeningVoice = false;
+            setVoiceUiListening(false);
+        }
+    }
+
+    private void buildVoiceServiceCandidates() {
+        voiceServices.clear();
+        List<ComponentName> ttsServices = new ArrayList<>();
+        List<ComponentName> googleAppServices = new ArrayList<>();
+        List<ComponentName> otherServices = new ArrayList<>();
+        List<ComponentName> asServices = new ArrayList<>();
+
+        try {
+            List<ResolveInfo> list = getPackageManager().queryIntentServices(
+                    new Intent(RecognitionService.SERVICE_INTERFACE), 0);
+            if (list != null) {
+                for (ResolveInfo info : list) {
+                    if (info.serviceInfo == null) continue;
+                    String pkg = info.serviceInfo.packageName;
+                    String cls = info.serviceInfo.name;
+                    ComponentName cn = new ComponentName(pkg, cls);
+                    if ("com.google.android.tts".equals(pkg)) {
+                        ttsServices.add(cn);
+                    } else if ("com.google.android.googlequicksearchbox".equals(pkg)) {
+                        googleAppServices.add(cn);
+                    } else if ("com.google.android.as".equals(pkg)) {
+                        asServices.add(cn);
+                    } else {
+                        otherServices.add(cn);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        voiceServices.addAll(ttsServices);
+        voiceServices.addAll(googleAppServices);
+        voiceServices.addAll(otherServices);
+        voiceServices.add(null);
+        voiceServices.addAll(asServices);
+    }
+
+    private void launchVoiceInput(String lang) {
+        runOnUiThread(() -> {
+            if (isListeningVoice) {
+                voiceSessionId++;
+                mainHandler.removeCallbacksAndMessages(null);
+                destroySpeechRecognizer(true);
+                return;
+            }
+
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_AUDIO_PERM);
+                return;
+            }
+
+            beginVoiceFlow();
+        });
+    }
+
+    private void beginVoiceFlow() {
+        voiceSessionId++;
+        mainHandler.removeCallbacksAndMessages(null);
+        destroySpeechRecognizer(false);
+
+        buildVoiceServiceCandidates();
+        voiceServiceIdx = 0;
+        voiceLangIdx = 0;
+        isListeningVoice = true;
+        setVoiceUiListening(true);
+
+        tryNextVoiceAttempt(voiceSessionId);
+    }
+
+    private void tryNextVoiceAttempt(final int sessionId) {
+        if (sessionId != voiceSessionId) return;
+
+        if (voiceServiceIdx >= voiceServices.size()) {
+            destroySpeechRecognizer(true);
+            launchVoiceIntentFallback("ar-DZ");
+            return;
+        }
+
+        final ComponentName serviceComponent = voiceServices.get(voiceServiceIdx);
+        final String language = VOICE_LANGS[voiceLangIdx];
+
+        destroySpeechRecognizer(false);
+
+        SpeechRecognizer recognizer = null;
+        try {
+            if (serviceComponent != null) {
+                recognizer = SpeechRecognizer.createSpeechRecognizer(this, serviceComponent);
+            } else if (SpeechRecognizer.isRecognitionAvailable(this)) {
+                recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+            }
+        } catch (Exception ignored) {
+            recognizer = null;
+        }
+
+        if (recognizer == null) {
+            voiceLangIdx = 0;
+            voiceServiceIdx++;
+            mainHandler.postDelayed(() -> tryNextVoiceAttempt(sessionId), 80);
+            return;
+        }
+
+        speechRecognizer = recognizer;
+        voiceReady = false;
+
+        speechRecognizer.setRecognitionListener(new RecognitionListener() {
+            @Override
+            public void onReadyForSpeech(Bundle params) {
+                if (sessionId == voiceSessionId) {
+                    voiceReady = true;
+                }
+            }
+
+            @Override
+            public void onBeginningOfSpeech() {}
+
+            @Override
+            public void onRmsChanged(float rmsdB) {}
+
+            @Override
+            public void onBufferReceived(byte[] buffer) {}
+
+            @Override
+            public void onEndOfSpeech() {}
+
+            @Override
+            public void onError(int error) {
+                if (sessionId != voiceSessionId) return;
+                boolean wasReady = voiceReady;
+
+                // Error 12: ERROR_LANGUAGE_NOT_SUPPORTED, Error 13: ERROR_LANGUAGE_UNAVAILABLE
+                if (error == 12 || error == 13) {
+                    destroySpeechRecognizer(false);
+                    voiceLangIdx++;
+                    if (voiceLangIdx >= VOICE_LANGS.length) {
+                        voiceLangIdx = 0;
+                        voiceServiceIdx++;
+                    }
+                    if (voiceServiceIdx < voiceServices.size()) {
+                        mainHandler.postDelayed(() -> tryNextVoiceAttempt(sessionId), 120);
+                        return;
+                    }
+                    destroySpeechRecognizer(true);
+                    String msg = "محرّك الصوت في جهازك لا يحتوي على اللغة العربية (رمز " + error
+                            + "). حدّث تطبيق Speech Recognition & Synthesis من Play وحمّل اللغة العربية داخله.";
+                    callJs("window.onNativeVoiceError&&window.onNativeVoiceError(" + JSONObject.quote(msg) + ")");
+                    return;
+                }
+
+                // Service init failure before speech starts -> try next service provider
+                if (!wasReady && (error == SpeechRecognizer.ERROR_CLIENT
+                        || error == SpeechRecognizer.ERROR_SERVER
+                        || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                        || error == 11)) {
+                    destroySpeechRecognizer(false);
+                    voiceLangIdx = 0;
+                    voiceServiceIdx++;
+                    if (voiceServiceIdx < voiceServices.size()) {
+                        mainHandler.postDelayed(() -> tryNextVoiceAttempt(sessionId), 150);
+                        return;
+                    }
+                }
+
+                destroySpeechRecognizer(true);
+
+                String msg;
+                if (error == SpeechRecognizer.ERROR_NO_MATCH
+                        || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                    msg = "لم يتم التقاط الصوت، حاول التحدث بوضوح مرة أخرى.";
+                } else if (error == SpeechRecognizer.ERROR_NETWORK
+                        || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT) {
+                    msg = "تأكد من الاتصال بالإنترنت للتعرف على الصوت.";
+                } else if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                    msg = "يرجى تفعيل صلاحية الميكروفون من إعدادات التطبيق.";
+                } else if (error == SpeechRecognizer.ERROR_AUDIO) {
+                    msg = "تعذر الوصول إلى الميكروفون.";
+                } else {
+                    msg = "تعذر التعرف على الصوت (رمز " + error + ").";
+                }
+                callJs("window.onNativeVoiceError&&window.onNativeVoiceError(" + JSONObject.quote(msg) + ")");
+            }
+
+            @Override
+            public void onResults(Bundle results) {
+                if (sessionId != voiceSessionId) return;
+                destroySpeechRecognizer(true);
+                ArrayList<String> matches = (results != null)
+                        ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        : null;
+                if (matches != null && !matches.isEmpty() && matches.get(0) != null && !matches.get(0).isEmpty()) {
+                    callJs("window.onNativeVoiceResult&&window.onNativeVoiceResult("
+                            + JSONObject.quote(matches.get(0)) + ")");
+                } else {
+                    callJs("window.onNativeVoiceError&&window.onNativeVoiceError("
+                            + JSONObject.quote("لم يتم التقاط الصوت.") + ")");
+                }
+            }
+
+            @Override
+            public void onPartialResults(Bundle partialResults) {}
+
+            @Override
+            public void onEvent(int eventType, Bundle params) {}
+        });
+
+        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, language);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language);
+        intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false);
+        intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+        intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
+
+        try {
+            speechRecognizer.startListening(intent);
+        } catch (Exception e) {
+            destroySpeechRecognizer(false);
+            voiceLangIdx = 0;
+            voiceServiceIdx++;
+            mainHandler.postDelayed(() -> tryNextVoiceAttempt(sessionId), 120);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void launchVoiceIntentFallback(String language) {
+        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, language);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language);
+        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+        intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "تحدث الآن… مثلاً: خبز 100، قهوة 120");
+        try {
+            startActivityForResult(intent, REQ_VOICE);
+        } catch (ActivityNotFoundException e) {
+            callJs("window.onNativeVoiceError&&window.onNativeVoiceError("
+                    + JSONObject.quote("ثبّت أو فعّل تطبيق Speech Recognition & Synthesis من متجر Play لتفعيل الصوت.")
+                    + ")");
+        }
     }
 
     private String readDataFile() {
@@ -211,157 +467,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void launchVoiceInput(String lang) {
-        runOnUiThread(() -> {
-            if (isListeningVoice) {
-                destroySpeechRecognizer();
-                return;
-            }
-
-            pendingVoiceLang = (lang != null && !lang.isEmpty()) ? lang : "ar-DZ";
-            retriedFallbackLang = false;
-
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_AUDIO_PERM);
-                return;
-            }
-
-            startVoiceRecognition(pendingVoiceLang);
-        });
-    }
-
-    private void startVoiceRecognition(String language) {
-        destroySpeechRecognizer();
-
-        SpeechRecognizer recognizer = null;
-        try {
-            if (SpeechRecognizer.isRecognitionAvailable(this)) {
-                recognizer = SpeechRecognizer.createSpeechRecognizer(this);
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-                    && SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
-                recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
-            }
-        } catch (Exception ignored) {
-            recognizer = null;
-        }
-
-        if (recognizer == null) {
-            launchVoiceIntentFallback(language);
-            return;
-        }
-
-        speechRecognizer = recognizer;
-        isListeningVoice = true;
-        voiceReady = false;
-        setVoiceUiListening(true);
-
-        speechRecognizer.setRecognitionListener(new RecognitionListener() {
-            @Override
-            public void onReadyForSpeech(Bundle params) {
-                voiceReady = true;
-            }
-
-            @Override
-            public void onBeginningOfSpeech() {}
-
-            @Override
-            public void onRmsChanged(float rmsdB) {}
-
-            @Override
-            public void onBufferReceived(byte[] buffer) {}
-
-            @Override
-            public void onEndOfSpeech() {}
-
-            @Override
-            public void onError(int error) {
-                boolean wasReady = voiceReady;
-                destroySpeechRecognizer();
-
-                if ((error == 12 || error == 13) && !retriedFallbackLang) {
-                    retriedFallbackLang = true;
-                    startVoiceRecognition("ar-SA");
-                    return;
-                }
-
-                if (!wasReady && (error == SpeechRecognizer.ERROR_CLIENT
-                        || error == SpeechRecognizer.ERROR_SERVER)) {
-                    launchVoiceIntentFallback(language);
-                    return;
-                }
-
-                String msg;
-                if (error == SpeechRecognizer.ERROR_NO_MATCH
-                        || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                    msg = "لم يتم التقاط الصوت، حاول التحدث بوضوح مرة أخرى.";
-                } else if (error == SpeechRecognizer.ERROR_NETWORK
-                        || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT) {
-                    msg = "تأكد من الاتصال بالإنترنت للتعرف على الصوت.";
-                } else if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                    msg = "يرجى تفعيل صلاحية الميكروفون من إعدادات التطبيق.";
-                } else if (error == SpeechRecognizer.ERROR_AUDIO) {
-                    msg = "تعذر الوصول إلى الميكروفون.";
-                } else {
-                    msg = "تعذر التعرف على الصوت (رمز " + error + "). يمكنك استعمال ميكروفون لوحة المفاتيح.";
-                }
-                callJs("window.onNativeVoiceError&&window.onNativeVoiceError(" + JSONObject.quote(msg) + ")");
-            }
-
-            @Override
-            public void onResults(Bundle results) {
-                destroySpeechRecognizer();
-                ArrayList<String> matches = (results != null)
-                        ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        : null;
-                if (matches != null && !matches.isEmpty() && matches.get(0) != null && !matches.get(0).isEmpty()) {
-                    callJs("window.onNativeVoiceResult&&window.onNativeVoiceResult("
-                            + JSONObject.quote(matches.get(0)) + ")");
-                } else {
-                    callJs("window.onNativeVoiceError&&window.onNativeVoiceError("
-                            + JSONObject.quote("لم يتم التقاط الصوت.") + ")");
-                }
-            }
-
-            @Override
-            public void onPartialResults(Bundle partialResults) {}
-
-            @Override
-            public void onEvent(int eventType, Bundle params) {}
-        });
-
-        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, language);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language);
-        intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
-        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
-        intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
-
-        try {
-            speechRecognizer.startListening(intent);
-        } catch (Exception e) {
-            destroySpeechRecognizer();
-            launchVoiceIntentFallback(language);
-        }
-    }
-
-    @SuppressWarnings("deprecation")
-    private void launchVoiceIntentFallback(String language) {
-        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, language);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language);
-        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
-        intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "تحدث الآن… مثلاً: خبز 100، قهوة 120");
-        try {
-            startActivityForResult(intent, REQ_VOICE);
-        } catch (ActivityNotFoundException e) {
-            callJs("window.onNativeVoiceError&&window.onNativeVoiceError("
-                    + JSONObject.quote("لا توجد خدمة صوتية مفعّلة. فعّل تطبيق Google أو Speech Services من Play، أو استعمل ميكروفون لوحة المفاتيح.")
-                    + ")");
-        }
-    }
-
     private void launchSaveFile(String filename, String text, String mime) {
         runOnUiThread(() -> {
             pendingSaveContent = (text != null) ? text : "";
@@ -383,7 +488,7 @@ public class MainActivity extends Activity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_AUDIO_PERM) {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                startVoiceRecognition(pendingVoiceLang);
+                beginVoiceFlow();
             } else {
                 callJs("window.onNativeVoiceError&&window.onNativeVoiceError("
                         + JSONObject.quote("يرجى السماح بصلاحية الميكروفون لاستعمال الإدخال الصوتي.") + ")");
@@ -441,7 +546,9 @@ public class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
         if (isListeningVoice) {
-            destroySpeechRecognizer();
+            voiceSessionId++;
+            mainHandler.removeCallbacksAndMessages(null);
+            destroySpeechRecognizer(true);
             return;
         }
         if (webView != null) {
